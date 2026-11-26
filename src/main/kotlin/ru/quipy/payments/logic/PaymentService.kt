@@ -20,13 +20,13 @@ interface PaymentExternalSystemAdapter {
 
     fun isEnabled(): Boolean
 
-    fun processingTime(): Duration
+    fun processingTime(retry: Boolean = false): Duration
 
     fun ratePerSecond(): Int
 
     fun parallelism(): Int
 
-    fun tryReserve(deadline: Long): Boolean
+    fun tryReserve(deadline: Long, retry: Boolean = false): Boolean
 
     fun release()
 
@@ -35,7 +35,7 @@ interface PaymentExternalSystemAdapter {
         amount: Int,
         paymentStartedAt: Long,
         deadline: Long,
-        onFinished: (Boolean) -> Unit,
+        onFinished: (Long?) -> Unit,
     )
 }
 
