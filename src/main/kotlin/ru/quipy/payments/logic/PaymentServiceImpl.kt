@@ -23,7 +23,7 @@ class PaymentSystemImpl(
     private val accounts = paymentAccounts.filter { it.isEnabled() }.sortedBy { it.price() }
     private val capacity = accounts.sumOf { it.capacityPerSecond() }
     private val averageMs = accounts.minOf { it.processingTime().toMillis() }
-    private val reserveMs = averageMs + 100
+    private val reserveMs = averageMs + 350
     private val lock = ReentrantLock()
     private val changed = lock.newCondition()
     private val pending = PriorityQueue<PaymentTask>(compareBy({ it.deadline }, { it.sequence }))
