@@ -27,6 +27,8 @@ interface PaymentExternalSystemAdapter {
 
     fun ratePerSecond(): Int
 
+    fun parallelism(): Int
+
     fun tryReserve(deadline: Long): Boolean
 
     fun release()
@@ -39,6 +41,9 @@ interface PaymentExternalSystemAdapter {
         onFinished: (Boolean) -> Unit,
     )
 }
+
+fun PaymentExternalSystemAdapter.capacityPerSecond(): Double =
+    minOf(ratePerSecond().toDouble(), parallelism() * 1_000.0 / processingTime().toMillis())
 
 /**
  * Describes properties of payment-provider accounts.

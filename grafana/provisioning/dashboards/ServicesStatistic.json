@@ -3468,6 +3468,20 @@
       ],
       "title": "Jetty Statistics",
       "type": "row"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "PBFA97CFB590B2093" },
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 8 },
+      "id": 100,
+      "targets": [
+        {
+          "expr": "sum by (outcome) (rate(payment_ingress_total[30s]))",
+          "legendFormat": "{{outcome}}",
+          "refId": "A"
+        }
+      ],
+      "title": "Payment admission per second",
+      "type": "timeseries"
     }
   ],
   "preload": false,

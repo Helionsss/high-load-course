@@ -51,7 +51,7 @@ class PaymentExternalSystemAdapterImpl(
         .build()
 
     private val ongoingWindow = NonBlockingOngoingWindow(parallelRequests)
-    private val rateLimiter = PacedRateLimiter(rateLimitPerSec)
+    private val rateLimiter = PacedRateLimiter(rateLimitPerSec.toDouble())
 
     override fun name() = accountName
 
@@ -62,6 +62,8 @@ class PaymentExternalSystemAdapterImpl(
     override fun processingTime() = requestAverageProcessingTime
 
     override fun ratePerSecond() = rateLimitPerSec
+
+    override fun parallelism() = parallelRequests
 
     override fun tryReserve(deadline: Long): Boolean {
         if (now() + requestAverageProcessingTime.toMillis() >= deadline) {
