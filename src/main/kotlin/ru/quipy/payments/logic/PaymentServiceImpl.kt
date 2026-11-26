@@ -23,6 +23,7 @@ class PaymentSystemImpl(
     private val accounts = paymentAccounts.filter { it.isEnabled() }.sortedBy { it.price() }
     private val capacity = accounts.sumOf { it.capacityPerSecond() }
     private val averageMs = accounts.minOf { it.processingTime().toMillis() }
+    private val reserveMs = averageMs + 100
     private val lock = ReentrantLock()
     private val changed = lock.newCondition()
     private val pending = PriorityQueue<PaymentTask>(compareBy({ it.deadline }, { it.sequence }))
@@ -54,7 +55,7 @@ class PaymentSystemImpl(
                 saturated.increment()
                 throw PaymentRejected(retryAfter)
             }
-            if (deadline - now() <= waitMs + averageMs) {
+            if (deadline - now() <= waitMs + reserveMs) {
                 expired.increment()
                 throw PaymentRejected(retryAfter)
             }
@@ -106,12 +107,7 @@ class PaymentSystemImpl(
                 return task to account
             }
 
-            val untilDeadline = TimeUnit.MILLISECONDS.toNanos(remainingMs - averageMs)
-            val untilPermit = accounts.minOf {
-                val nanos = it.nanosUntilRatePermit()
-                if (nanos > 0) nanos else Long.MAX_VALUE
-            }
-            changed.awaitNanos(minOf(untilDeadline, untilPermit))
+            changed.awaitNanos(TimeUnit.MILLISECONDS.toNanos(remainingMs - averageMs))
         }
         return null
     }

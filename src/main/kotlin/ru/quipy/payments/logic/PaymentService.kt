@@ -26,8 +26,6 @@ interface PaymentExternalSystemAdapter {
 
     fun parallelism(): Int
 
-    fun nanosUntilRatePermit(): Long
-
     fun tryReserve(deadline: Long): Boolean
 
     fun release()

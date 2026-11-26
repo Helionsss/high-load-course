@@ -18,6 +18,8 @@ import ru.quipy.payments.api.PaymentAggregate
 import java.io.IOException
 import java.time.Duration
 import java.util.*
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.LockSupport
 
 
 // Advice: always treat time as a Duration
@@ -65,11 +67,8 @@ class PaymentExternalSystemAdapterImpl(
 
     override fun parallelism() = parallelRequests
 
-    override fun nanosUntilRatePermit() = rateLimiter.nanosUntilNextSlot()
-
     override fun tryReserve(deadline: Long): Boolean {
         return deadline - now() > requestAverageProcessingTime.toMillis() &&
-            nanosUntilRatePermit() == 0L &&
             ongoingWindow.putIntoWindow() is NonBlockingOngoingWindow.WindowResponse.Success
     }
 
@@ -97,11 +96,10 @@ class PaymentExternalSystemAdapterImpl(
             post(emptyBody)
         }.build()
 
-        if (deadline <= now()) {
+        if (!awaitRatePermit(deadline)) {
             complete(paymentId, transactionId, false, "Deadline exceeded before submission", onFinished)
             return
         }
-        check(rateLimiter.tick())
         client.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 logger.error("[$accountName] Payment failed for txId: $transactionId, payment: $paymentId", e)
@@ -135,6 +133,16 @@ class PaymentExternalSystemAdapterImpl(
                 }
             }
         })
+    }
+
+    private fun awaitRatePermit(deadline: Long): Boolean {
+        while (!Thread.currentThread().isInterrupted) {
+            val waitNanos = rateLimiter.nanosUntilNextSlot()
+            if (waitNanos >= TimeUnit.MILLISECONDS.toNanos(deadline - now())) return false
+            if (rateLimiter.tick()) return true
+            LockSupport.parkNanos(waitNanos)
+        }
+        return false
     }
 
     private fun complete(

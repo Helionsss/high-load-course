@@ -72,7 +72,6 @@ class PaymentSystemImplTest {
         override fun processingTime(): Duration = Duration.ofMillis(200)
         override fun ratePerSecond() = 10
         override fun parallelism() = 1
-        override fun nanosUntilRatePermit() = 0L
         override fun tryReserve(deadline: Long) = occupied.compareAndSet(false, true)
         override fun release() = occupied.set(false)
 
