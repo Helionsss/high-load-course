@@ -24,6 +24,7 @@ class PaymentSystemImpl(
     private val capacity = accounts.sumOf { it.capacityPerSecond() }
     private val averageMs = accounts.minOf { it.processingTime().toMillis() }
     private val reserveMs = averageMs + 350
+    private val ingress = PaymentAdmissionRateLimiter(capacity)
     private val lock = ReentrantLock()
     private val changed = lock.newCondition()
     private val pending = PriorityQueue<PaymentTask>(compareBy({ it.deadline }, { it.sequence }))
@@ -32,6 +33,7 @@ class PaymentSystemImpl(
     private val accepted = metrics.counter("payment_ingress", "outcome", "accepted")
     private val expired = metrics.counter("payment_ingress", "outcome", "deadline")
     private val saturated = metrics.counter("payment_ingress", "outcome", "capacity")
+    private val rateLimited = metrics.counter("payment_ingress", "outcome", "rate")
     private val dropped = metrics.counter("payment_queue_expired")
     private val dispatcher = NamedThreadFactory("payment-dispatcher").newThread(::dispatchLoop)
 
@@ -55,8 +57,13 @@ class PaymentSystemImpl(
                 saturated.increment()
                 throw PaymentRejected(retryAfter)
             }
-            if (deadline - now() <= waitMs + reserveMs) {
+            val waitBudgetMs = deadline - now() - reserveMs
+            if (waitBudgetMs <= waitMs) {
                 expired.increment()
+                throw PaymentRejected(retryAfter)
+            }
+            if (!ingress.tryAcquire(waitBudgetMs)) {
+                rateLimited.increment()
                 throw PaymentRejected(retryAfter)
             }
             pending.add(PaymentTask(paymentId, amount, paymentStartedAt, deadline, sequence++, prepare))
