@@ -3482,6 +3482,17 @@
       ],
       "title": "Payment admission per second",
       "type": "timeseries"
+    },
+    {
+      "datasource": { "type": "prometheus", "uid": "PBFA97CFB590B2093" },
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 8 },
+      "id": 101,
+      "targets": [
+        { "expr": "payment_queue_size", "legendFormat": "Queued", "refId": "A" },
+        { "expr": "increase(payment_queue_expired_total[30s])", "legendFormat": "Expired over 30 s", "refId": "B" }
+      ],
+      "title": "Payment queue",
+      "type": "timeseries"
     }
   ],
   "preload": false,

@@ -1,112 +1,144 @@
 package ru.quipy.payments.logic
 
+import io.micrometer.core.instrument.MeterRegistry
+import jakarta.annotation.PreDestroy
 import org.slf4j.LoggerFactory
+import org.springframework.beans.factory.annotation.Value
 import org.springframework.stereotype.Service
 import ru.quipy.common.utils.NamedThreadFactory
-import java.util.*
-import java.util.concurrent.PriorityBlockingQueue
+import java.util.PriorityQueue
+import java.util.UUID
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.locks.LockSupport
-
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+import kotlin.math.ceil
 
 @Service
 class PaymentSystemImpl(
-    private val paymentAccounts: List<PaymentExternalSystemAdapter>
+    paymentAccounts: List<PaymentExternalSystemAdapter>,
+    metrics: MeterRegistry,
+    @Value("\${payment.queue.max-size:512}") private val maxQueueSize: Int,
 ) : PaymentService {
-    companion object {
-        val logger = LoggerFactory.getLogger(PaymentSystemImpl::class.java)
-
-        private const val MAX_ATTEMPTS = 3
-        private const val IDLE_POLL_MILLIS = 2L
-        private const val BUSY_PARK_NANOS = 1_000_000L
-    }
-
-    private val accountsByPrice = paymentAccounts.filter { it.isEnabled() }.sortedBy { it.price() }
-    private val sequence = AtomicLong(0)
-    private val pending = PriorityBlockingQueue<PaymentTask>(1024) { left, right ->
-        val byDeadline = left.deadline.compareTo(right.deadline)
-        if (byDeadline != 0) byDeadline else left.sequence.compareTo(right.sequence)
-    }
+    private val logger = LoggerFactory.getLogger(javaClass)
+    private val accounts = paymentAccounts.filter { it.isEnabled() }.sortedBy { it.price() }
+    private val capacity = accounts.sumOf { it.capacityPerSecond() }
+    private val averageMs = accounts.minOf { it.processingTime().toMillis() }
+    private val lock = ReentrantLock()
+    private val changed = lock.newCondition()
+    private val pending = PriorityQueue<PaymentTask>(compareBy({ it.deadline }, { it.sequence }))
+    private var sequence = 0L
+    private var closed = false
+    private val accepted = metrics.counter("payment_ingress", "outcome", "accepted")
+    private val expired = metrics.counter("payment_ingress", "outcome", "deadline")
+    private val saturated = metrics.counter("payment_ingress", "outcome", "capacity")
+    private val dropped = metrics.counter("payment_queue_expired")
+    private val dispatcher = NamedThreadFactory("payment-dispatcher").newThread(::dispatchLoop)
 
     init {
-        NamedThreadFactory("payment-dispatcher").newThread(::dispatchLoop).start()
+        require(maxQueueSize > 0)
+        metrics.gauge("payment_queue_size", this) { lock.withLock { pending.size.toDouble() } }
+        dispatcher.start()
     }
 
-    override fun submitPaymentRequest(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
-        pending.offer(PaymentTask(paymentId, amount, paymentStartedAt, deadline, sequence.incrementAndGet(), 1))
+    override fun submitPaymentRequest(
+        paymentId: UUID,
+        amount: Int,
+        paymentStartedAt: Long,
+        deadline: Long,
+        prepare: () -> Unit,
+    ) {
+        lock.withLock {
+            val waitMs = estimatedWaitMs()
+            val retryAfter = ceil(waitMs / 1_000.0).toLong().coerceAtLeast(1)
+            if (closed || pending.size >= maxQueueSize) {
+                saturated.increment()
+                throw PaymentRejected(retryAfter)
+            }
+            if (deadline - now() <= waitMs + averageMs) {
+                expired.increment()
+                throw PaymentRejected(retryAfter)
+            }
+            pending.add(PaymentTask(paymentId, amount, paymentStartedAt, deadline, sequence++, prepare))
+            accepted.increment()
+            changed.signal()
+        }
     }
+
+    private fun estimatedWaitMs() = ceil(pending.size * 1_000.0 / capacity).toLong()
 
     private fun dispatchLoop() {
-        while (!Thread.currentThread().isInterrupted) {
-            val task = awaitTask() ?: continue
+        try {
+            while (true) {
+                val (task, account) = lock.withLock { awaitAssignment() } ?: return
+                try {
+                    task.prepare()
+                    account.submitPayment(task.id, task.amount, task.startedAt, task.deadline) {
+                        lock.withLock { changed.signal() }
+                    }
+                } catch (e: Exception) {
+                    account.release()
+                    logger.error("Could not submit payment {}", task.id, e)
+                }
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
 
-            if (now() >= task.deadline) {
-                logger.warn("Payment ${task.paymentId} dropped, deadline exceeded while waiting in the submission queue")
+    private fun awaitAssignment(): Pair<PaymentTask, PaymentExternalSystemAdapter>? {
+        while (!closed) {
+            val task = pending.peek()
+            if (task == null) {
+                changed.await()
                 continue
             }
 
-            if (!tryDispatch(task)) {
-                pending.offer(task)
-                LockSupport.parkNanos(BUSY_PARK_NANOS)
+            val remainingMs = task.deadline - now()
+            if (remainingMs <= averageMs) {
+                pending.remove()
+                dropped.increment()
+                continue
             }
-        }
-    }
 
-    private fun awaitTask(): PaymentTask? {
-        return try {
-            pending.poll(IDLE_POLL_MILLIS, TimeUnit.MILLISECONDS)
-        } catch (e: InterruptedException) {
-            Thread.currentThread().interrupt()
-            null
-        }
-    }
-
-    private fun tryDispatch(task: PaymentTask): Boolean {
-        val cheapest = accountsByPrice.firstOrNull() ?: return false
-
-        for (account in accountsByPrice) {
-            if (account.tryReserve(task.deadline)) {
-                send(account, task)
-                return true
+            val account = availableAccount(task)
+            if (account != null) {
+                pending.remove()
+                return task to account
             }
-            if (account === cheapest && !mustEscalate(task, cheapest)) {
-                return false
+
+            val untilDeadline = TimeUnit.MILLISECONDS.toNanos(remainingMs - averageMs)
+            val untilPermit = accounts.minOf {
+                val nanos = it.nanosUntilRatePermit()
+                if (nanos > 0) nanos else Long.MAX_VALUE
             }
+            changed.awaitNanos(minOf(untilDeadline, untilPermit))
         }
-        return false
+        return null
     }
 
-    private fun send(account: PaymentExternalSystemAdapter, task: PaymentTask) {
-        try {
-            account.submitPayment(task.paymentId, task.amount, task.paymentStartedAt, task.deadline) { succeeded ->
-                onAttemptFinished(task, succeeded)
-            }
-        } catch (e: Exception) {
-            logger.error("Failed to submit payment ${task.paymentId} through ${account.name()}", e)
-            account.release()
-            onAttemptFinished(task, false)
-        }
+    private fun availableAccount(task: PaymentTask): PaymentExternalSystemAdapter? {
+        val cheapest = accounts.first()
+        if (cheapest.tryReserve(task.deadline)) return cheapest
+        val cheapestWaitMs = ceil(pending.size * 1_000.0 / cheapest.capacityPerSecond()).toLong()
+        if (task.deadline - now() > cheapestWaitMs + cheapest.processingTime().toMillis()) return null
+        return accounts.asSequence().drop(1).firstOrNull { it.tryReserve(task.deadline) }
     }
 
-    private fun onAttemptFinished(task: PaymentTask, succeeded: Boolean) {
-        if (succeeded || now() >= task.deadline || task.attempts >= MAX_ATTEMPTS) {
-            return
+    @PreDestroy
+    fun close() {
+        lock.withLock {
+            closed = true
+            pending.clear()
+            changed.signalAll()
         }
-        pending.offer(task.copy(attempts = task.attempts + 1, sequence = sequence.incrementAndGet()))
-    }
-
-    private fun mustEscalate(task: PaymentTask, cheapest: PaymentExternalSystemAdapter): Boolean {
-        val queueDelayMillis = pending.size.toLong() * 1000L / cheapest.ratePerSecond().coerceAtLeast(1)
-        return now() + queueDelayMillis + cheapest.processingTime().toMillis() >= task.deadline
     }
 
     private data class PaymentTask(
-        val paymentId: UUID,
+        val id: UUID,
         val amount: Int,
-        val paymentStartedAt: Long,
+        val startedAt: Long,
         val deadline: Long,
         val sequence: Long,
-        val attempts: Int,
+        val prepare: () -> Unit,
     )
 }

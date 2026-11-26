@@ -51,7 +51,7 @@ class PaymentExternalSystemAdapterImpl(
         .build()
 
     private val ongoingWindow = NonBlockingOngoingWindow(parallelRequests)
-    private val rateLimiter = PacedRateLimiter(rateLimitPerSec.toDouble())
+    private val rateLimiter = PacedRateLimiter(rateLimitPerSec.toDouble(), safetyFactor = 1.005)
 
     override fun name() = accountName
 
@@ -65,18 +65,12 @@ class PaymentExternalSystemAdapterImpl(
 
     override fun parallelism() = parallelRequests
 
+    override fun nanosUntilRatePermit() = rateLimiter.nanosUntilNextSlot()
+
     override fun tryReserve(deadline: Long): Boolean {
-        if (now() + requestAverageProcessingTime.toMillis() >= deadline) {
-            return false
-        }
-        if (ongoingWindow.putIntoWindow() is NonBlockingOngoingWindow.WindowResponse.Fail) {
-            return false
-        }
-        if (!rateLimiter.tick()) {
-            ongoingWindow.releaseWindow()
-            return false
-        }
-        return true
+        return deadline - now() > requestAverageProcessingTime.toMillis() &&
+            nanosUntilRatePermit() == 0L &&
+            ongoingWindow.putIntoWindow() is NonBlockingOngoingWindow.WindowResponse.Success
     }
 
     override fun release() {
@@ -103,6 +97,11 @@ class PaymentExternalSystemAdapterImpl(
             post(emptyBody)
         }.build()
 
+        if (deadline <= now()) {
+            complete(paymentId, transactionId, false, "Deadline exceeded before submission", onFinished)
+            return
+        }
+        check(rateLimiter.tick())
         client.newCall(request).enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) {
                 logger.error("[$accountName] Payment failed for txId: $transactionId, payment: $paymentId", e)
